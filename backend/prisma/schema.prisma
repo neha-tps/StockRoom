@@ -8,32 +8,115 @@ datasource db {
   provider = "postgresql"
 }
 
-model StockMovement {
-  id String @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+// ---------------------------------------------------------------------------
+// Enums
+// ---------------------------------------------------------------------------
 
-  sourceMovementRef String? @unique @map("source_movement_ref")
-
-  itemId   String @map("item_id")
-  siteId   String @map("site_id")
-  quantity Int
-  actorId  String @map("actor_id")
-
-  createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
-
-  @@index([itemId, siteId])
-  @@index([actorId])
-  @@index([createdAt])
-  @@map("stock_movements")
+enum SiteType {
+  YARD
+  SHOWROOM
 }
+
+enum StockGrade {
+  GOOD
+  SECONDS
+  SCRAP
+}
+
+enum MovementType {
+  OPENING_STOCK
+  RECEIPT
+  ISSUE
+  TRANSFER_OUT
+  TRANSFER_IN
+  ADJUSTMENT
+  CUT_CONSUME
+  CUT_PRODUCE
+  REGRADE_OUT
+  REGRADE_IN
+  REVERSAL
+}
+
+enum AdjustmentReason {
+  BREAKAGE
+  WASTAGE_IN_CUTTING
+  MISCOUNT
+  FOUND
+  SAMPLE
+  THEFT_SUSPECTED
+  OTHER
+}
+
+enum PurchaseOrderStatus {
+  OPEN
+  PARTIALLY_RECEIVED
+  RECEIVED
+  CLOSED
+  CANCELLED
+}
+
+enum TransferStatus {
+  REQUESTED
+  IN_TRANSIT
+  RECEIVED
+  DISCREPANCY_OPEN
+  CLOSED
+}
+
+enum OffcutStatus {
+  AVAILABLE
+  USED
+  SCRAPPED
+}
+
+enum CountStatus {
+  OPEN
+  SUBMITTED
+  APPROVED
+  REJECTED
+}
+
+enum ApprovalStatus {
+  PENDING_APPROVAL
+  APPROVED
+  REJECTED
+}
+
+enum ImportRowStatus {
+  LOADED
+  CORRECTED
+  SKIPPED
+}
+
+// ---------------------------------------------------------------------------
+// Core Multi-Tenant, Sites & Access Control (R1–R4, Rule 10)
+// ---------------------------------------------------------------------------
 
 model Company {
   id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   name      String
+  gstin     String?
+  address   String?
+  phone     String?
+  isActive  Boolean  @default(true) @map("is_active")
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
 
-  sites        Site[]
-  staffRoles   StaffRole[]
-  itemVariants ItemVariant[]
+  sites            Site[]
+  staffRoles       StaffRole[]
+  users            User[]
+  suppliers        Supplier[]
+  itemVariants     ItemVariant[]
+  unitConversions  ItemUnitConversion[]
+  stockBalances    StockBalance[]
+  stockMovements   StockMovement[]
+  purchaseOrders   PurchaseOrder[]
+  goodsReceipts    GoodsReceipt[]
+  transfers        Transfer[]
+  offcuts          Offcut[]
+  cutOperations    CutOperation[]
+  stockCounts      StockCount[]
+  regradeEntries   RegradeEntry[]
+  importBatches    ImportBatch[]
 
   @@map("companies")
 }
@@ -41,12 +124,28 @@ model Company {
 model Site {
   id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   companyId String   @map("company_id") @db.Uuid
+  code      String   // e.g. GP, SC, SN, UK, KP
   name      String
+  type      SiteType
+  address   String?
+  isActive  Boolean  @default(true) @map("is_active")
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
 
-  company   Company    @relation(fields: [companyId], references: [id], onDelete: Cascade)
-  locations Location[]
+  company         Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  locations       Location[]
+  userSites       UserSite[]
+  stockBalances   StockBalance[]
+  stockMovements  StockMovement[]
+  purchaseOrders  PurchaseOrder[]
+  goodsReceipts   GoodsReceipt[]
+  transfersOut    Transfer[]      @relation("TransferFromSite")
+  transfersIn     Transfer[]      @relation("TransferToSite")
+  offcuts         Offcut[]
+  cutOperations   CutOperation[]
+  stockCounts     StockCount[]
+  regradeEntries  RegradeEntry[]
 
+  @@unique([companyId, code])
   @@index([companyId])
   @@map("sites")
 }
@@ -54,11 +153,15 @@ model Site {
 model Location {
   id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   siteId    String   @map("site_id") @db.Uuid
-  name      String
+  name      String   // Bay / rack / godown zone
+  isActive  Boolean  @default(true) @map("is_active")
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
 
-  site Site @relation(fields: [siteId], references: [id], onDelete: Cascade)
+  site        Site         @relation(fields: [siteId], references: [id], onDelete: Cascade)
+  offcuts     Offcut[]
+  stockCounts StockCount[]
 
+  @@unique([siteId, name])
   @@index([siteId])
   @@map("locations")
 }
@@ -66,26 +169,497 @@ model Location {
 model StaffRole {
   id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   companyId String   @map("company_id") @db.Uuid
-  name      String
+  name      String   // ADMIN, YARD_SUPERVISOR, PURCHASE, SHOWROOM_MANAGER, SHOWROOM_STAFF, VIEWER
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
 
   company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  users   User[]
 
   @@unique([companyId, name])
   @@index([companyId])
   @@map("staff_roles")
 }
 
-model ItemVariant {
+model User {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId    String   @map("company_id") @db.Uuid
+  roleId       String   @map("role_id") @db.Uuid
+  email        String
+  fullName     String   @map("full_name")
+  passwordHash String   @map("password_hash")
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  company            Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  role               StaffRole       @relation(fields: [roleId], references: [id])
+  sites              UserSite[]
+  stockMovements     StockMovement[]
+  receiptsCreated    GoodsReceipt[]
+  transfersOut       Transfer[]      @relation("TransferDispatchedBy")
+  transfersIn        Transfer[]      @relation("TransferReceivedBy")
+  cutOperations      CutOperation[]
+  countsPerformed    StockCount[]    @relation("CountedBy")
+  countsApproved     StockCount[]    @relation("CountApprovedBy")
+  regradesPrepared   RegradeEntry[]  @relation("RegradePreparedBy")
+  regradesChecked    RegradeEntry[]  @relation("RegradeCheckedBy")
+  regradesApproved   RegradeEntry[]  @relation("RegradeApprovedBy")
+  importBatches      ImportBatch[]
+
+  @@unique([companyId, email])
+  @@index([companyId])
+  @@map("users")
+}
+
+model UserSite {
+  userId String @map("user_id") @db.Uuid
+  siteId String @map("site_id") @db.Uuid
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+  site Site @relation(fields: [siteId], references: [id], onDelete: Cascade)
+
+  @@id([userId, siteId])
+  @@index([siteId])
+  @@map("user_sites")
+}
+
+// ---------------------------------------------------------------------------
+// Item Master & UOM Conversions (R5–R8, R27–R28, Rule 1–3)
+// ---------------------------------------------------------------------------
+
+model Supplier {
   id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   companyId String   @map("company_id") @db.Uuid
-  code      String
   name      String
+  isActive  Boolean  @default(true) @map("is_active")
   createdAt DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
 
-  company Company @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  company        Company         @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  purchaseOrders PurchaseOrder[]
+
+  @@unique([companyId, name])
+  @@index([companyId])
+  @@map("suppliers")
+}
+
+model ItemVariant {
+  id                     String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId              String   @map("company_id") @db.Uuid
+  code                   String
+  name                   String
+  category               String?  // GRP from Excel
+  brand                  String?  // BRAND from Excel
+  gradeOrSize            String?  @map("grade_or_size")
+  hsnCode                String?  @map("hsn_code") // Stored as String to preserve leading zeros
+  baseUnit               String   @map("base_unit") // Normalized UOM: KG, NOS, BOX, BAG, MTR, SQFT, LTR, etc.
+  defaultRate            Decimal? @map("default_rate") @db.Decimal(18, 4)
+  trackPiecesAndWeight   Boolean  @default(false) @map("track_pieces_and_weight") // True for steel (R28)
+  standardLengthM        Decimal? @map("standard_length_m") @db.Decimal(10, 3) // 12m TMT, 6m pipes (Rule 2)
+  minOffcutLengthM       Decimal? @map("min_offcut_length_m") @db.Decimal(10, 3) // 1m TMT, 0.5m pipes (Rule 3)
+  standardWeightPerMeter Decimal? @map("standard_weight_per_meter") @db.Decimal(10, 4)
+  isDiscontinued         Boolean  @default(false) @map("is_discontinued") // R8, Rule 10
+  createdAt              DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  company            Company              @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  unitConversions    ItemUnitConversion[]
+  stockBalances      StockBalance[]
+  stockMovements     StockMovement[]
+  purchaseOrderLines PurchaseOrderLine[]
+  goodsReceiptLines  GoodsReceiptLine[]
+  transferLines      TransferLine[]
+  offcuts            Offcut[]
+  cutOperations      CutOperation[]
+  stockCountLines    StockCountLine[]
+  regradeEntries     RegradeEntry[]
 
   @@unique([companyId, code])
   @@index([companyId])
+  @@index([companyId, name])
+  @@index([companyId, category])
   @@map("item_variants")
+}
+
+model ItemUnitConversion {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId    String   @map("company_id") @db.Uuid
+  itemId       String   @map("item_id") @db.Uuid
+  unit         String   // Alternate unit, e.g. BUNDLE, NOS, BAG, MTR, SQFT
+  factorToBase Decimal  @map("factor_to_base") @db.Decimal(18, 6) // 1 `unit` = factorToBase * `item.baseUnit`
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  company Company     @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  item    ItemVariant @relation(fields: [itemId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, itemId, unit])
+  @@index([companyId, itemId])
+  @@map("item_unit_conversions")
+}
+
+// ---------------------------------------------------------------------------
+// Stock Ledger & Optimistic Balance (R9–R13, R27–R28, R35, Rule 1, 4, 9)
+// ---------------------------------------------------------------------------
+
+model StockBalance {
+  id         String     @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId  String     @map("company_id") @db.Uuid
+  itemId     String     @map("item_id") @db.Uuid
+  siteId     String     @map("site_id") @db.Uuid
+  grade      StockGrade @default(GOOD)
+  quantity   Decimal    @default(0) @db.Decimal(18, 3) // Held in base unit to 3 decimal places (Rule 1)
+  pieceCount Int        @default(0) @map("piece_count") // For steel dual tracking (R28)
+  version    Int        @default(0) // Optimistic concurrency lock (R13)
+  updatedAt  DateTime   @updatedAt @map("updated_at") @db.Timestamptz(3)
+
+  company Company     @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  item    ItemVariant @relation(fields: [itemId], references: [id], onDelete: Cascade)
+  site    Site        @relation(fields: [siteId], references: [id], onDelete: Cascade)
+
+  @@unique([companyId, itemId, siteId, grade])
+  @@index([companyId, siteId, grade])
+  @@map("stock_balances")
+}
+
+model StockMovement {
+  id                 String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId          String            @map("company_id") @db.Uuid
+  sourceMovementRef  String?           @map("source_movement_ref")
+  itemId             String            @map("item_id") @db.Uuid
+  siteId             String            @map("site_id") @db.Uuid
+  grade              StockGrade        @default(GOOD)
+  movementType       MovementType      @map("movement_type")
+  quantity           Decimal           @db.Decimal(18, 3) // Signed delta in base unit (Rule 1)
+  pieceCount         Int?              @map("piece_count") // Signed piece delta for steel (R28)
+  enteredUnit        String?           @map("entered_unit")
+  enteredQuantity    Decimal?          @map("entered_quantity") @db.Decimal(18, 3)
+  unitCost           Decimal?          @map("unit_cost") @db.Decimal(18, 4) // Cost per base unit (Rule 4)
+  reason             AdjustmentReason?
+  reasonNote         String?           @map("reason_note") // Mandatory when reason = OTHER (Rule 9)
+  deliverySlipNo     String?           @map("delivery_slip_no") // Section 5.2
+  referenceId        String?           @map("reference_id") @db.Uuid // PO/GRN/Transfer/Count/Cut/Regrade ID
+  reversesMovementId String?           @map("reverses_movement_id") @db.Uuid // R10 immutable corrections
+  actorId            String            @map("actor_id") @db.Uuid
+  createdAt          DateTime          @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  company          Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  item             ItemVariant    @relation(fields: [itemId], references: [id])
+  site             Site           @relation(fields: [siteId], references: [id])
+  actor            User           @relation(fields: [actorId], references: [id])
+  reversesMovement StockMovement? @relation("MovementReversal", fields: [reversesMovementId], references: [id])
+  reversedBy       StockMovement[] @relation("MovementReversal")
+
+  @@unique([companyId, sourceMovementRef])
+  @@index([companyId, itemId, siteId, createdAt])
+  @@index([actorId])
+  @@index([createdAt])
+  @@map("stock_movements")
+}
+
+// ---------------------------------------------------------------------------
+// Purchasing & Receiving (R14–R17, R29, Rule 8)
+// ---------------------------------------------------------------------------
+
+model PurchaseOrder {
+  id         String              @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId  String              @map("company_id") @db.Uuid
+  poNumber   String              @map("po_number")
+  supplierId String              @map("supplier_id") @db.Uuid
+  siteId     String              @map("site_id") @db.Uuid
+  status     PurchaseOrderStatus @default(OPEN)
+  createdAt  DateTime            @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  company  Company             @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  supplier Supplier            @relation(fields: [supplierId], references: [id])
+  site     Site                @relation(fields: [siteId], references: [id])
+  lines    PurchaseOrderLine[]
+  receipts GoodsReceipt[]
+
+  @@unique([companyId, poNumber])
+  @@index([companyId, siteId])
+  @@map("purchase_orders")
+}
+
+model PurchaseOrderLine {
+  id          String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  poId        String  @map("po_id") @db.Uuid
+  itemId      String  @map("item_id") @db.Uuid
+  orderedQty  Decimal @map("ordered_qty") @db.Decimal(18, 3) // In base unit
+  receivedQty Decimal @default(0) @map("received_qty") @db.Decimal(18, 3)
+  unit        String
+  unitCost    Decimal @map("unit_cost") @db.Decimal(18, 4)
+
+  purchaseOrder PurchaseOrder      @relation(fields: [poId], references: [id], onDelete: Cascade)
+  item          ItemVariant        @relation(fields: [itemId], references: [id])
+  receiptLines  GoodsReceiptLine[]
+
+  @@index([poId])
+  @@map("purchase_order_lines")
+}
+
+model GoodsReceipt {
+  id                      String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId               String   @map("company_id") @db.Uuid
+  grnNumber               String   @map("grn_number")
+  poId                    String   @map("po_id") @db.Uuid
+  siteId                  String   @map("site_id") @db.Uuid
+  weighbridgeSlipNo       String?  @map("weighbridge_slip_no")
+  grossWeightKg           Decimal? @map("gross_weight_kg") @db.Decimal(18, 3)
+  tareWeightKg            Decimal? @map("tare_weight_kg") @db.Decimal(18, 3)
+  netWeightKg             Decimal? @map("net_weight_kg") @db.Decimal(18, 3)
+  invoiceWeightKg         Decimal? @map("invoice_weight_kg") @db.Decimal(18, 3)
+  weightVariancePct       Decimal? @map("weight_variance_pct") @db.Decimal(8, 4)
+  isWeightVarianceFlagged Boolean  @default(false) @map("is_weight_variance_flagged") // >0.5% (R29, Rule 8)
+  receivedById            String   @map("received_by_id") @db.Uuid
+  receivedAt              DateTime @default(now()) @map("received_at") @db.Timestamptz(3)
+
+  company       Company            @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  purchaseOrder PurchaseOrder      @relation(fields: [poId], references: [id])
+  site          Site               @relation(fields: [siteId], references: [id])
+  receivedBy    User               @relation(fields: [receivedById], references: [id])
+  lines         GoodsReceiptLine[]
+
+  @@unique([companyId, grnNumber])
+  @@index([companyId, poId])
+  @@map("goods_receipts")
+}
+
+model GoodsReceiptLine {
+  id          String  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  receiptId   String  @map("receipt_id") @db.Uuid
+  poLineId    String  @map("po_line_id") @db.Uuid
+  itemId      String  @map("item_id") @db.Uuid
+  receivedQty Decimal @map("received_qty") @db.Decimal(18, 3) // In base unit
+  pieceCount  Int?    @map("piece_count") // R28
+  unitCost    Decimal @map("unit_cost") @db.Decimal(18, 4) // Rule 4
+
+  receipt GoodsReceipt      @relation(fields: [receiptId], references: [id], onDelete: Cascade)
+  poLine  PurchaseOrderLine @relation(fields: [poLineId], references: [id])
+  item    ItemVariant       @relation(fields: [itemId], references: [id])
+
+  @@index([receiptId])
+  @@map("goods_receipt_lines")
+}
+
+// ---------------------------------------------------------------------------
+// Transfers & Yard Transfer Note (R18–R22, R30, Rule 5, Document Format 1)
+// ---------------------------------------------------------------------------
+
+model Transfer {
+  id                   String         @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId            String         @map("company_id") @db.Uuid
+  noteNo               String         @map("note_no")
+  fromSiteId           String         @map("from_site_id") @db.Uuid
+  toSiteId             String         @map("to_site_id") @db.Uuid
+  status               TransferStatus @default(IN_TRANSIT)
+  truckNo              String?        @map("truck_no")
+  driverName           String?        @map("driver_name")
+  weighbridgeSlipNoOut String?        @map("weighbridge_slip_no_out")
+  netWeightOutKg       Decimal?       @map("net_weight_out_kg") @db.Decimal(18, 3)
+  weighbridgeSlipNoIn  String?        @map("weighbridge_slip_no_in")
+  netWeightInKg        Decimal?       @map("net_weight_in_kg") @db.Decimal(18, 3)
+  weightVariancePct    Decimal?       @map("weight_variance_pct") @db.Decimal(8, 4)
+  supervisorNote       String?        @map("supervisor_note") // Required if steel variance >0.5% (Rule 5)
+  loadedByName         String?        @map("loaded_by_name")
+  dispatchedById       String         @map("dispatched_by_id") @db.Uuid
+  dispatchedAt         DateTime       @default(now()) @map("dispatched_at") @db.Timestamptz(3)
+  receivedByName       String?        @map("received_by_name")
+  receivedById         String?        @map("received_by_id") @db.Uuid
+  receivedAt           DateTime?      @map("received_at") @db.Timestamptz(3)
+
+  company      Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  fromSite     Site           @relation("TransferFromSite", fields: [fromSiteId], references: [id])
+  toSite       Site           @relation("TransferToSite", fields: [toSiteId], references: [id])
+  dispatchedBy User           @relation("TransferDispatchedBy", fields: [dispatchedById], references: [id])
+  receivedBy   User?          @relation("TransferReceivedBy", fields: [receivedById], references: [id])
+  lines        TransferLine[]
+
+  @@unique([companyId, noteNo])
+  @@index([companyId, status])
+  @@map("transfers")
+}
+
+model TransferLine {
+  id                 String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  transferId         String   @map("transfer_id") @db.Uuid
+  itemId             String   @map("item_id") @db.Uuid
+  unit               String
+  dispatchedQty      Decimal  @map("dispatched_qty") @db.Decimal(18, 3)
+  dispatchedPieces   Int?     @map("dispatched_pieces")
+  dispatchedWeightKg Decimal? @map("dispatched_weight_kg") @db.Decimal(18, 3)
+  receivedQty        Decimal? @map("received_qty") @db.Decimal(18, 3)
+  receivedPieces     Int?     @map("received_pieces")
+  receivedWeightKg   Decimal? @map("received_weight_kg") @db.Decimal(18, 3)
+  shortfallReason    String?  @map("shortfall_reason") // R20
+  remarks            String?
+
+  transfer Transfer    @relation(fields: [transferId], references: [id], onDelete: Cascade)
+  item     ItemVariant @relation(fields: [itemId], references: [id])
+
+  @@index([transferId])
+  @@map("transfer_lines")
+}
+
+// ---------------------------------------------------------------------------
+// Cutting & Offcuts (R31–R34, Rule 2 & 3)
+// ---------------------------------------------------------------------------
+
+model Offcut {
+  id         String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId  String       @map("company_id") @db.Uuid
+  itemId     String       @map("item_id") @db.Uuid
+  siteId     String       @map("site_id") @db.Uuid
+  locationId String?      @map("location_id") @db.Uuid
+  lengthM    Decimal      @map("length_m") @db.Decimal(10, 3)
+  weightKg   Decimal?     @map("weight_kg") @db.Decimal(18, 3)
+  status     OffcutStatus @default(AVAILABLE)
+  createdAt  DateTime     @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  company  Company     @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  item     ItemVariant @relation(fields: [itemId], references: [id])
+  site     Site        @relation(fields: [siteId], references: [id])
+  location Location?   @relation(fields: [locationId], references: [id])
+
+  @@index([companyId, itemId, siteId, status, lengthM]) // Supports "at least this long" lookup (R32)
+  @@map("offcuts")
+}
+
+model CutOperation {
+  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId       String   @map("company_id") @db.Uuid
+  siteId          String   @map("site_id") @db.Uuid
+  itemId          String   @map("item_id") @db.Uuid
+  sourceLengthM   Decimal  @map("source_length_m") @db.Decimal(10, 3)
+  cutLengthM      Decimal  @map("cut_length_m") @db.Decimal(10, 3)
+  cutPieces       Int      @map("cut_pieces")
+  remainderM      Decimal  @map("remainder_m") @db.Decimal(10, 3)
+  scrappedAuto    Boolean  @default(false) @map("scrapped_auto") // True if below minOffcutLengthM (R33)
+  deliverySlipNo  String?  @map("delivery_slip_no")
+  actorId         String   @map("actor_id") @db.Uuid
+  createdAt       DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  company Company     @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  site    Site        @relation(fields: [siteId], references: [id])
+  item    ItemVariant @relation(fields: [itemId], references: [id])
+  actor   User        @relation(fields: [actorId], references: [id])
+
+  @@index([companyId, siteId, itemId])
+  @@map("cut_operations")
+}
+
+// ---------------------------------------------------------------------------
+// Counts & Adjustments (R23–R26, Rule 6 & 9)
+// ---------------------------------------------------------------------------
+
+model StockCount {
+  id           String      @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId    String      @map("company_id") @db.Uuid
+  siteId       String      @map("site_id") @db.Uuid
+  locationId   String?     @map("location_id") @db.Uuid
+  category     String?
+  status       CountStatus @default(OPEN)
+  countedById  String      @map("counted_by_id") @db.Uuid
+  approvedById String?     @map("approved_by_id") @db.Uuid
+  approvedAt   DateTime?   @map("approved_at") @db.Timestamptz(3)
+  createdAt    DateTime    @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  company    Company          @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  site       Site             @relation(fields: [siteId], references: [id])
+  location   Location?        @relation(fields: [locationId], references: [id])
+  countedBy  User             @relation("CountedBy", fields: [countedById], references: [id])
+  approvedBy User?            @relation("CountApprovedBy", fields: [approvedById], references: [id])
+  lines      StockCountLine[]
+
+  @@index([companyId, siteId, status])
+  @@map("stock_counts")
+}
+
+model StockCountLine {
+  id                    String            @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  countId               String            @map("count_id") @db.Uuid
+  itemId                String            @map("item_id") @db.Uuid
+  grade                 StockGrade        @default(GOOD)
+  countedQty            Decimal           @map("counted_qty") @db.Decimal(18, 3)
+  systemQtySnapshot     Decimal?          @map("system_qty_snapshot") @db.Decimal(18, 3) // Hidden during blind count (R24)
+  varianceQty           Decimal?          @map("variance_qty") @db.Decimal(18, 3)
+  variancePct           Decimal?          @map("variance_pct") @db.Decimal(8, 4)
+  requiresAdminApproval Boolean           @default(false) @map("requires_admin_approval") // >0.5% (Rule 6)
+  reason                AdjustmentReason?
+  reasonNote            String?           @map("reason_note")
+
+  count StockCount  @relation(fields: [countId], references: [id], onDelete: Cascade)
+  item  ItemVariant @relation(fields: [itemId], references: [id])
+
+  @@unique([countId, itemId, grade])
+  @@map("stock_count_lines")
+}
+
+// ---------------------------------------------------------------------------
+// Damaged Stock & Seconds/Scrap Statement (R35–R37, Rule 4 & 7, Doc Format 2)
+// ---------------------------------------------------------------------------
+
+model RegradeEntry {
+  id                    String           @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId             String           @map("company_id") @db.Uuid
+  siteId                String           @map("site_id") @db.Uuid
+  itemId                String           @map("item_id") @db.Uuid
+  fromGrade             StockGrade       @default(GOOD) @map("from_grade")
+  toGrade               StockGrade       @map("to_grade") // SECONDS or SCRAP
+  quantity              Decimal          @db.Decimal(18, 3)
+  unit                  String
+  costValue             Decimal          @map("cost_value") @db.Decimal(18, 2) // 50% for SECONDS, 0 for SCRAP (Rule 4)
+  reason                AdjustmentReason
+  reasonNote            String?          @map("reason_note")
+  requiresAdminApproval Boolean          @default(false) @map("requires_admin_approval") // >20 boxes, 100kg, or Rs.10k (Rule 7)
+  status                ApprovalStatus   @default(PENDING_APPROVAL)
+  preparedById          String           @map("prepared_by_id") @db.Uuid
+  checkedById           String?          @map("checked_by_id") @db.Uuid // Accounts
+  approvedById          String?          @map("approved_by_id") @db.Uuid
+  approvedAt            DateTime?        @map("approved_at") @db.Timestamptz(3)
+  createdAt             DateTime         @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  company    Company     @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  site       Site        @relation(fields: [siteId], references: [id])
+  item       ItemVariant @relation(fields: [itemId], references: [id])
+  preparedBy User        @relation("RegradePreparedBy", fields: [preparedById], references: [id])
+  checkedBy  User?       @relation("RegradeCheckedBy", fields: [checkedById], references: [id])
+  approvedBy User?       @relation("RegradeApprovedBy", fields: [approvedById], references: [id])
+
+  @@index([companyId, siteId, toGrade, createdAt])
+  @@map("regrade_entries")
+}
+
+// ---------------------------------------------------------------------------
+// Idempotent Data Loading & Row Report (R38–R40, Acceptance #7)
+// ---------------------------------------------------------------------------
+
+model ImportBatch {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  companyId    String   @map("company_id") @db.Uuid
+  fileName     String   @map("file_name")
+  fileHash     String   @map("file_hash")
+  totalRows    Int      @map("total_rows")
+  loadedRows   Int      @default(0) @map("loaded_rows")
+  correctedRows Int     @default(0) @map("corrected_rows")
+  skippedRows  Int      @default(0) @map("skipped_rows")
+  uploadedById String   @map("uploaded_by_id") @db.Uuid
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz(3)
+
+  company    Company        @relation(fields: [companyId], references: [id], onDelete: Cascade)
+  uploadedBy User           @relation(fields: [uploadedById], references: [id])
+  rows       ImportRowLog[]
+
+  @@index([companyId, fileHash])
+  @@map("import_batches")
+}
+
+model ImportRowLog {
+  id        String          @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  batchId   String          @map("batch_id") @db.Uuid
+  rowNumber Int             @map("row_number")
+  rawName   String?         @map("raw_name")
+  status    ImportRowStatus
+  message   String?
+
+  batch ImportBatch @relation(fields: [batchId], references: [id], onDelete: Cascade)
+
+  @@unique([batchId, rowNumber])
+  @@map("import_row_logs")
 }
