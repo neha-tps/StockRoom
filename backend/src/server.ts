@@ -1,5 +1,10 @@
+<<<<<<< Updated upstream
 
 
+=======
+import http from "http";
+import { prisma } from "./config/prisma";
+>>>>>>> Stashed changes
 import { env } from "./config/env";
 import app from "./app";
 import {
@@ -11,6 +16,7 @@ import {
   connectRedis,
   checkRedisConnection,
 } from "./config/redis";
+import { initSocketServer } from "./realtime/socket";
 
 async function startServer(): Promise<void> {
   try {
@@ -91,3 +97,13 @@ async function startServer(): Promise<void> {
 }
 
 void startServer();
+
+const PORT = Number(process.env.PORT ?? 5000);
+const CORS_ORIGIN = process.env.CORS_ORIGIN ?? "http://localhost:5173";
+
+const httpServer = http.createServer(app);
+initSocketServer(httpServer, CORS_ORIGIN);
+
+httpServer.listen(PORT, () => {
+  console.log(`StockRoom API + Socket.io listening on http://localhost:${PORT}`);
+});
